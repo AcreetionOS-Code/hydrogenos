@@ -29,9 +29,60 @@ jobs:
         env:
           MIRROR_KEY: ${{ secrets.MIRROR_KEY }}
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$MIRROR_KEY" > ~/.ssh/mirror_key
-          chmod 600 ~/.ssh/mirror_key
+          set -euo pipefail
+          KEY_FILE="$HOME/.ssh/mirror_key"
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+
+          # Previously an unset secret silently wrote a blank line into the key
+          # file and ssh died later with "error in libcrypto" - a message that
+          # says nothing about the actual problem. Fail here, loudly, and name
+          # the knob.
+          if [ -z "${MIRROR_KEY:-}" ]; then
+            echo "::error title=Missing secret::secrets.MIRROR_KEY is empty. Generate a deploy key with write access on the counterpart repo (ssh-keygen -t ed25519 -N '' -f mirror_key) and store the private half as the MIRROR_KEY secret."
+            exit 1
+          fi
+
+          # Secrets get pasted mangled all the time: Windows line endings, a
+          # literal \n from a single-line field, or the whole key base64ed by
+          # whoever created the secret. Normalise all three here so ssh only
+          # ever sees something it can read.
+          key="${MIRROR_KEY//$'\r'/}"
+          shape="unrecognised"
+          case "$key" in
+            # This check must come first: a single-line paste still contains the
+            # -----BEGIN header, so matching the header first would skip the
+            # conversion and hand ssh one giant line.
+            *'\n'*)
+              shape="literal-backslash-n"
+              # printf %b turns the two-character \n into a real newline.
+              key="$(printf '%b' "$key")" ;;
+            *'-----BEGIN'*)
+              shape="pem" ;;
+            *)
+              # Last resort: the secret may be the whole key, base64-encoded.
+              # Here-string, not a pipe: with pipefail on, grep -q exiting on
+              # the first match can SIGPIPE the writer and flip the condition.
+              if decoded="$(printf '%s' "$key" | base64 -d 2>/dev/null)" \
+                 && grep -q 'PRIVATE KEY' <<<"$decoded"; then
+                shape="base64-wrapped"
+                key="$decoded"
+              fi ;;
+          esac
+
+          printf '%s\n' "$key" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          # -P '' so an encrypted key fails right here instead of hanging on a
+          # passphrase prompt nobody can answer on a runner.
+          if ! ssh-keygen -y -P '' -f "$KEY_FILE" > "$KEY_FILE.pub" 2>/dev/null; then
+            # Report shape and length only. Never the key bytes or a prefix of
+            # them - GitHub masks the full secret string, so a partial print is
+            # exactly the part that would not get masked.
+            echo "::error title=Bad MIRROR_KEY::secrets.MIRROR_KEY is set (${#MIRROR_KEY} bytes, looked like: ${shape}) but it is not a usable unencrypted private key. Re-upload it: gh secret set MIRROR_KEY < mirror_key"
+            exit 1
+          fi
+          echo "Deploy key loaded: $(ssh-keygen -lf "$KEY_FILE.pub" | awk '{print $1, $4}')"
 
       - name: Push mirrored refs (fast-forward only, no force)
         env:
@@ -44,43 +95,77 @@ jobs:
           DEL_REF: ${{ github.event.ref }}
         run: |
           set -euo pipefail
-          git config core.sshCommand "ssh -i ~/.ssh/mirror_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+
+          # An unset variable used to produce git@github.com:.git - a repo with
+          # no name in it. Better to stop before touching the network.
+          if [ -z "${COUNTERPART:-}" ]; then
+            echo "::error title=Missing variable::vars.COUNTERPART_REPO is empty. Set it to owner/repo on GitHub: gh variable set COUNTERPART_REPO --body 'owner/repo'"
+            exit 1
+          fi
+
+          git config core.sshCommand "ssh -i $HOME/.ssh/mirror_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
           git config user.name 'mirror-bot'
           git config user.email 'mirror-bot@users.noreply.github.com'
           git remote add counterpart "git@github.com:${COUNTERPART}.git"
 
-          if [ "$EVENT" = "push" ] && git log -1 --pretty=%B | grep -q '\[skip mirror\]'; then
+          # Here-string for the same pipefail/SIGPIPE reason as above. The guard
+          # only has to be right, and a pipe made it flaky.
+          if [ "$EVENT" = "push" ] && grep -q '\[skip mirror\]' <<<"$(git log -1 --pretty=%B)"; then
             echo "Commit marked [skip mirror] - stopping."
             exit 0
           fi
 
-          case "$EVENT" in
-            delete)
-              case "$DEL_TYPE" in
-                branch) NS=heads ;;
-                *)      NS=tags  ;;
-              esac
-              echo "Propagating deletion of ${DEL_TYPE} ${DEL_REF}"
-              git push counterpart ":refs/${NS}/${DEL_REF}"
-              ;;
-            schedule|workflow_dispatch)
-              echo "Reconciliation sweep of all heads and tags"
-              git push counterpart 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
-              ;;
-            *)
-              case "$REF_TYPE" in
-                branch) NS=heads ;;
-                *)      NS=tags  ;;
-              esac
-              echo "Mirroring ${REF_TYPE} ${REF_NAME} -> refs/${NS}/${REF_NAME} on ${COUNTERPART} (fast-forward only)"
-              git push counterpart "${REF}:refs/${NS}/${REF_NAME}"
-              ;;
-          esac
+          # Tee the push so the failure summary can quote what git actually
+          # said instead of guessing. pipefail is on, so a failed push still
+          # fails the step through the pipe.
+          PUSH_LOG=/tmp/mirror-push.log
+          {
+            case "$EVENT" in
+              delete)
+                case "$DEL_TYPE" in
+                  branch) NS=heads ;;
+                  *)      NS=tags  ;;
+                esac
+                echo "Propagating deletion of ${DEL_TYPE} ${DEL_REF}"
+                git push counterpart ":refs/${NS}/${DEL_REF}"
+                ;;
+              schedule|workflow_dispatch)
+                echo "Reconciliation sweep of all heads and tags"
+                git push counterpart 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+                ;;
+              *)
+                case "$REF_TYPE" in
+                  branch) NS=heads ;;
+                  *)      NS=tags  ;;
+                esac
+                echo "Mirroring ${REF_TYPE} ${REF_NAME} -> refs/${NS}/${REF_NAME} on ${COUNTERPART} (fast-forward only)"
+                git push counterpart "${REF}:refs/${NS}/${REF_NAME}"
+                ;;
+            esac
+          } 2>&1 | tee "$PUSH_LOG"
 
-      - name: Summarize divergence on failure
+      # This step used to hardcode "the counterpart has diverged" for every
+      # failure, including a missing key, which is a lie in the one place people
+      # look first. Match the push log and say only what it supports.
+      - name: Summarize failure
         if: failure()
         run: |
-          echo "### Mirror push failed" >> "$GITHUB_STEP_SUMMARY"
-          echo "The counterpart repository has diverged (non-fast-forward)." >> "$GITHUB_STEP_SUMMARY"
-          echo "Resolve manually, then re-run this workflow via workflow_dispatch." >> "$GITHUB_STEP_SUMMARY"
+          LOG=/tmp/mirror-push.log
+          grep_log() { [ -f "$LOG" ] && grep -Eq "$1" "$LOG"; }
+
+          {
+            echo "### Mirror failed"
+            echo ""
+            if grep_log 'Permission denied|publickey|Host key verification failed'; then
+              echo "- SSH could not authenticate to the counterpart. Check that \`MIRROR_KEY\` is the private half of a deploy key with write access on \`${{ vars.COUNTERPART_REPO }}\`."
+            elif grep_log 'non-fast-forward|\[rejected\]|fetch first'; then
+              echo "- The counterpart has diverged (non-fast-forward). Resolve manually, then re-run this workflow via workflow_dispatch."
+            elif grep_log 'Repository not found|does not appear to be a git repository'; then
+              echo "- The counterpart repository does not exist or the deploy key has no access to it: \`${{ vars.COUNTERPART_REPO }}\`."
+            else
+              echo "- Not a divergence. See the failing step above for the real error."
+            fi
+            echo ""
+            echo "Log: $LOG"
+          } >> "$GITHUB_STEP_SUMMARY"
           exit 0
