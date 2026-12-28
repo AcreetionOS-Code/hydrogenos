@@ -131,7 +131,13 @@ jobs:
                 ;;
               schedule|workflow_dispatch)
                 echo "Reconciliation sweep of all heads and tags"
-                git push counterpart 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+                # actions/checkout only creates ONE local branch - the one it
+                # checked out. Pushing refs/heads/* therefore mirrored a single
+                # branch, printed "sweep" and exited 0. Verified against a
+                # live run: 7 branches upstream, 1 on the counterpart.
+                # checkout's fetch puts every head in refs/remotes/origin/*, so
+                # sweep from there. Tags are already local and complete.
+                git push counterpart 'refs/remotes/origin/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
                 ;;
               *)
                 case "$REF_TYPE" in
